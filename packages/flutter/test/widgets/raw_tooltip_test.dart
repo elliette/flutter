@@ -3339,6 +3339,117 @@ void main() {
       expect(dismissIntentInvoked, isTrue);
     },
   );
+
+  testWidgets('RawTooltip with ignorePointer and keepOpenOnHover stays visible while hovered', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      WidgetsApp(
+        color: const Color(0x00000000),
+        pageRouteBuilder: <T>(RouteSettings settings, WidgetBuilder builder) {
+          return PageRouteBuilder<T>(pageBuilder: (BuildContext context, _, _) => builder(context));
+        },
+        home: Center(
+          child: RawTooltip(
+            semanticsTooltip: tooltipText,
+            ignorePointer: true,
+            keepOpenOnHover: true,
+            dismissDelay: Duration.zero,
+            positionDelegate: (TooltipPositionContext context) => Offset(
+              context.target.dx - context.tooltipSize.width / 2,
+              context.target.dy + context.targetSize.height / 2,
+            ),
+            tooltipBuilder: (BuildContext context, Animation<double> animation) =>
+                const SizedBox(width: 80, height: 30, child: Text(tooltipText)),
+            child: const SizedBox(width: 40, height: 40, child: Text('Trigger')),
+          ),
+        ),
+      ),
+    );
+
+    final TestGesture gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    await gesture.moveTo(tester.getCenter(find.text('Trigger')));
+    await tester.pumpAndSettle();
+    expect(find.text(tooltipText), findsOneWidget);
+
+    // Move onto the tooltip overlay; stays visible even with Duration.zero dismissDelay.
+    await gesture.moveTo(tester.getCenter(find.text(tooltipText)));
+    await tester.pumpAndSettle();
+    expect(find.text(tooltipText), findsOneWidget);
+
+    // Move away; tooltip dismisses.
+    await gesture.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
+    expect(find.text(tooltipText), findsNothing);
+  });
+
+  testWidgets(
+    'RawTooltip with ignorePointer and keepOpenOnHover does not block hover, tap, or neighbor tooltips',
+    (WidgetTester tester) async {
+      var neighborHovered = false;
+      var neighborTaps = 0;
+
+      await tester.pumpWidget(
+        WidgetsApp(
+          color: const Color(0x00000000),
+          pageRouteBuilder: <T>(RouteSettings settings, WidgetBuilder builder) {
+            return PageRouteBuilder<T>(
+              pageBuilder: (BuildContext context, _, _) => builder(context),
+            );
+          },
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                RawTooltip(
+                  semanticsTooltip: tooltipText,
+                  ignorePointer: true,
+                  keepOpenOnHover: true,
+                  positionDelegate: (TooltipPositionContext context) =>
+                      Offset(0, context.target.dy + context.targetSize.height / 2),
+                  tooltipBuilder: (BuildContext context, Animation<double> animation) =>
+                      const SizedBox(width: 100, height: 40, child: Text(tooltipText)),
+                  child: const SizedBox(width: 40, height: 40, child: Text('Trigger')),
+                ),
+                MouseRegion(
+                  onEnter: (_) => neighborHovered = true,
+                  onExit: (_) => neighborHovered = false,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => neighborTaps++,
+                    child: const SizedBox(width: 100, height: 60),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      final TestGesture gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await gesture.addPointer(location: const Offset(500, 500));
+      addTearDown(gesture.removePointer);
+
+      await gesture.moveTo(tester.getCenter(find.text('Trigger')));
+      await tester.pumpAndSettle();
+      final Offset tooltipCenter = tester.getCenter(find.text(tooltipText));
+
+      await gesture.moveTo(tooltipCenter);
+      await tester.pumpAndSettle();
+      expect(find.text(tooltipText), findsOneWidget);
+      expect(neighborHovered, isTrue);
+
+      await gesture.down(tooltipCenter);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(neighborTaps, 1);
+      expect(find.text(tooltipText), findsNothing);
+    },
+  );
 }
 
 Future<void> setWidgetForTooltipMode(

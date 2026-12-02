@@ -256,6 +256,7 @@ class RawTooltip extends StatefulWidget {
     this.animationStyle = _kDefaultAnimationStyle,
     this.positionDelegate,
     this.ignorePointer = false,
+    this.keepOpenOnHover = false,
     required this.child,
   });
 
@@ -469,7 +470,24 @@ class RawTooltip extends StatefulWidget {
   ///
   /// * [IgnorePointer], for more information about how pointer events are
   /// handled or ignored.
+  /// * [keepOpenOnHover], which keeps the tooltip visible while hovered even
+  ///   when [ignorePointer] is true.
   final bool ignorePointer;
+
+  /// Whether the tooltip overlay stays visible while hovered when
+  /// [ignorePointer] is true.
+  ///
+  /// When both [ignorePointer] and [keepOpenOnHover] are true, the overlay uses
+  /// a translucent [MouseRegion] around an [IgnorePointer] child so that moving
+  /// a mouse pointer onto the tooltip keeps it visible (satisfying WCAG 2.2
+  /// Success Criterion 1.4.13) while clicks, hovers, and scrolls still reach
+  /// the widgets beneath it.
+  ///
+  /// When [ignorePointer] is false, the overlay already stays visible while
+  /// hovered and this property has no effect.
+  ///
+  /// Defaults to false.
+  final bool keepOpenOnHover;
 
   /// The widget below this widget in the tree.
   ///
@@ -587,11 +605,28 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
   // a PointerDown event interacts with some other UI component.
   final Set<int> _activeHoveringPointerDevices = <int>{};
 
+  // The ids of mouse devices hovering the overlay when ignorePointer and
+  // keepOpenOnHover are both true. Kept separate from
+  // _activeHoveringPointerDevices so another tooltip's child underneath can
+  // still take over and dismiss this tooltip.
+  final Set<int> _activeOverlayHoveringDevices = <int>{};
+
+  // Whether the current dismissal was initiated by _handleMouseExit (as opposed
+  // to Escape, a tap, or another tooltip taking over), so moving from the child
+  // directly onto a pass-through overlay still keeps the tooltip open even when
+  // dismissDelay is Duration.zero.
+  bool _dismissedByMouseExit = false;
+
+  bool get _isHovered =>
+      _activeHoveringPointerDevices.isNotEmpty || _activeOverlayHoveringDevices.isNotEmpty;
+
   AnimationStatus _animationStatus = AnimationStatus.dismissed;
   void _handleStatusChanged(AnimationStatus status) {
     assert(mounted);
     switch ((_animationStatus.isDismissed, status.isDismissed)) {
       case (false, true):
+        _activeOverlayHoveringDevices.clear();
+        _dismissedByMouseExit = false;
         if (RawTooltip._openedTooltips.remove(this) && RawTooltip._openedTooltips.isEmpty) {
           FocusManager.instance.removeEarlyKeyEventHandler(_handleEarlyKeyEvent);
           HardwareKeyboard.instance.removeHandler(_handleHardwareKeyEvent);
@@ -625,6 +660,7 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
 
   void _scheduleShowTooltip({required Duration withDelay, Duration? touchDelay}) {
     assert(mounted);
+    _dismissedByMouseExit = false;
     void show() {
       assert(mounted);
 
@@ -654,6 +690,7 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
       'timer must not be active when the tooltip is animating out',
     );
 
+    _dismissedByMouseExit = false;
     _timer?.cancel();
     _timer = null;
     // Use _backingController instead of _controller to prevent the lazy getter
@@ -731,6 +768,7 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
     }
     _scheduleDismissTooltip();
     _activeHoveringPointerDevices.clear();
+    _activeOverlayHoveringDevices.clear();
   }
 
   void _handleTap() {
@@ -742,8 +780,8 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
     widget.onTriggered?.call();
     _scheduleShowTooltip(
       withDelay: Duration.zero,
-      // _activeHoveringPointerDevices keep the tooltip visible.
-      touchDelay: _activeHoveringPointerDevices.isEmpty ? widget.touchDelay : null,
+      // Hovering pointer devices keep the tooltip visible.
+      touchDelay: _isHovered ? null : widget.touchDelay,
     );
   }
 
@@ -760,7 +798,7 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
   }
 
   void _handlePressUp() {
-    if (_activeHoveringPointerDevices.isNotEmpty) {
+    if (_isHovered) {
       return;
     }
     _scheduleDismissTooltip(withDelay: widget.touchDelay);
@@ -803,8 +841,32 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
       return;
     }
     _activeHoveringPointerDevices.remove(event.device);
-    if (_activeHoveringPointerDevices.isEmpty) {
+    if (!_isHovered) {
       _scheduleDismissTooltip(withDelay: widget.dismissDelay);
+      _dismissedByMouseExit = true;
+    }
+  }
+
+  void _handleOverlayMouseEnter(PointerEnterEvent event) {
+    if (_backingController?.isForwardOrCompleted ?? false) {
+      _activeOverlayHoveringDevices.add(event.device);
+      _dismissedByMouseExit = false;
+      _timer?.cancel();
+      _timer = null;
+    } else if (_dismissedByMouseExit) {
+      _activeOverlayHoveringDevices.add(event.device);
+      _scheduleShowTooltip(withDelay: Duration.zero);
+    }
+  }
+
+  void _handleOverlayMouseExit(PointerExitEvent event) {
+    if (_activeOverlayHoveringDevices.isEmpty) {
+      return;
+    }
+    _activeOverlayHoveringDevices.remove(event.device);
+    if (!_isHovered) {
+      _scheduleDismissTooltip(withDelay: widget.dismissDelay);
+      _dismissedByMouseExit = true;
     }
   }
 
@@ -884,14 +946,22 @@ class RawTooltipState extends State<RawTooltip> with SingleTickerProviderStateMi
     );
 
     // Keep the tooltip visible while the overlay child is hovered.
-    final Widget tooltip = IgnorePointer(
-      ignoring: widget.ignorePointer,
-      child: _ExclusiveMouseRegion(
-        onEnter: _handleMouseEnter,
-        onExit: _handleMouseExit,
-        child: widget.tooltipBuilder(context, _overlayAnimation),
+    final Widget tooltip = switch ((widget.ignorePointer, widget.keepOpenOnHover)) {
+      (true, true) => MouseRegion(
+        hitTestBehavior: HitTestBehavior.translucent,
+        onEnter: _handleOverlayMouseEnter,
+        onExit: _handleOverlayMouseExit,
+        child: IgnorePointer(child: widget.tooltipBuilder(context, _overlayAnimation)),
       ),
-    );
+      _ => IgnorePointer(
+        ignoring: widget.ignorePointer,
+        child: _ExclusiveMouseRegion(
+          onEnter: _handleMouseEnter,
+          onExit: _handleMouseExit,
+          child: widget.tooltipBuilder(context, _overlayAnimation),
+        ),
+      ),
+    };
 
     final Widget overlayChild = Positioned.fill(
       bottom: MediaQuery.maybeViewInsetsOf(context)?.bottom ?? 0.0,
